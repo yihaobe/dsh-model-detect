@@ -1,6 +1,6 @@
 {
   "name": "dsh-model-detect",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "private": true,
   "type": "module",
   "description": "DeepSeek Harness 模型指纹检测插件，复用 DSH 已配置的供应商与模型。",
