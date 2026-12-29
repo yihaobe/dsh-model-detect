@@ -1,4 +1,4 @@
-import { createElement as h, useEffect, useMemo, useState } from 'react'
+import { createElement as h, useEffect, useMemo, useState, useSyncExternalStore } from 'react'
 import type { ReactNode } from 'react'
 import styles from './styles.css'
 
@@ -115,22 +115,116 @@ function SampleCard({ challenge, reply, busy }: { challenge: Challenge; reply?: 
   )
 }
 
-function ModelDetectView(): ReactNode {
-  const [catalog, setCatalog] = useState<Catalog | null>(null)
-  const [provider, setProvider] = useState('')
-  const [model, setModel] = useState('')
-  const [busy, setBusy] = useState(false)
-  const [refreshing, setRefreshing] = useState(false)
-  const [used, setUsed] = useState(false)
-  const [effort, setEffort] = useState('')
-  const [parallel, setParallel] = useState(false)
+type DetectionState = {
+  catalog: Catalog | null
+  provider: string
+  model: string
+  effort: string
+  parallel: boolean
+  busy: boolean
+  used: boolean
+  refreshing: boolean
+  replies: JobStatus['replies']
+  result: DetectionResult | null
+  error: string
+  storageError: string
+}
+
+// 每次插件加载仅创建一份任务状态。切换主面板只退订视图，不中断提交或轮询。
+function createDetectionStore() {
+  let state: DetectionState = {
+    catalog: null, provider: '', model: '', effort: '', parallel: false,
+    busy: false, used: false, refreshing: false, replies: [], result: null, error: '', storageError: '',
+  }
+  const listeners = new Set<() => void>()
+  let disposed = false
+  let timer: ReturnType<typeof setTimeout> | undefined
+
+  function update(patch: Partial<DetectionState>) {
+    if (disposed) return
+    state = { ...state, ...patch }
+    listeners.forEach(listener => listener())
+  }
+
+  async function refresh(initial = false) {
+    if (disposed || state.busy || state.refreshing || (initial && state.used)) return
+    update({ refreshing: true, error: '' })
+    try {
+      const catalog = await call<Catalog>({ action: 'catalog' })
+      const provider = catalog.selection.provider ?? catalog.providers[0]?.id ?? ''
+      const models = catalog.providers.find(item => item.id === provider)?.models ?? []
+      update({
+        catalog, used: false, replies: [], result: null,
+        ...(initial ? { provider, model: catalog.selection.model ?? models[0]?.id ?? '', effort: '' } : {}),
+      })
+    } catch (reason) {
+      update({ error: reason instanceof Error ? reason.message : String(reason) })
+    } finally {
+      update({ refreshing: false })
+    }
+  }
+
+  async function poll(token: string, parallel: boolean) {
+    try {
+      const status = await call<JobStatus>({ action: 'status', token })
+      if (disposed) return
+      const { replies, result } = status
+      if (status.state === 'running') {
+        timer = setTimeout(() => void poll(token, parallel), 1000)
+        update({ replies })
+      } else if (status.state === 'done' && result) {
+        let storageError = ''
+        try {
+          const record = { id: token, savedAt: Date.now(), parallel, result }
+          const records = [record, ...readHistory().filter(item => item.id !== token)].slice(0, 100)
+          localStorage.setItem(HISTORY_KEY, JSON.stringify(records))
+        } catch {
+          storageError = '未能保存本次检测结果，请检查浏览器的本地存储设置。'
+        }
+        update({ replies, result, storageError, busy: false })
+      } else {
+        update({ replies, error: status.message ?? '模型检测失败。', busy: false })
+      }
+    } catch (reason) {
+      update({ error: reason instanceof Error ? reason.message : String(reason), busy: false })
+    }
+  }
+
+  async function start(reasoningEffort?: string) {
+    const { catalog, provider, model } = state
+    if (disposed || catalog?.progressProtocol !== 'json-poll-v1' || !provider || !model || state.busy || state.refreshing || state.used) return
+    const parallel = state.parallel && catalog.supportsParallel === true
+    // 在等待 Host 确认前锁定原样本，避免立即切页时换题或重复请求。
+    update({ busy: true, used: true, error: '', result: null, replies: [] })
+    try {
+      await call({ action: 'start', token: catalog.token, provider, model, parallel, reasoningEffort })
+      if (!disposed) void poll(catalog.token, parallel)
+    } catch (reason) {
+      update({ error: reason instanceof Error ? reason.message : String(reason), busy: false })
+    }
+  }
+
+  return {
+    getSnapshot: () => state,
+    subscribe(listener: () => void) {
+      listeners.add(listener)
+      return () => { listeners.delete(listener) }
+    },
+    dispose() {
+      disposed = true
+      clearTimeout(timer)
+      listeners.clear()
+    },
+    update, refresh, start,
+  }
+}
+
+function ModelDetectView({ store }: { store: ReturnType<typeof createDetectionStore> }): ReactNode {
+  const { catalog, provider, model, busy, refreshing, used, effort, parallel, storageError, error, result, replies } =
+    useSyncExternalStore(store.subscribe, store.getSnapshot)
   const [page, setPage] = useState<'detect' | 'history'>('detect')
   const [history, setHistory] = useState<HistoryRecord[]>([])
-  const [storageError, setStorageError] = useState('')
   const [reasoning, setReasoning] = useState<{ provider: string; model: string; value?: Reasoning } | null>(null)
-  const [error, setError] = useState('')
-  const [result, setResult] = useState<DetectionResult | null>(null)
-  const [replies, setReplies] = useState<(string | null)[]>([])
 
   const selectedProvider = useMemo(() => catalog?.providers.find(item => item.id === provider), [catalog, provider])
   const compatible = catalog?.progressProtocol === 'json-poll-v1'
@@ -141,20 +235,11 @@ function ModelDetectView(): ReactNode {
 
   useEffect(mountStyles, [])
 
-  useEffect(() => {
-    void call<Catalog>({ action: 'catalog' }).then(value => {
-      setCatalog(value)
-      const nextProvider = value.selection.provider ?? value.providers[0]?.id ?? ''
-      const nextModels = value.providers.find(item => item.id === nextProvider)?.models ?? []
-      setProvider(nextProvider)
-      setModel(value.selection.model ?? nextModels[0]?.id ?? '')
-    }).catch(reason => setError(reason instanceof Error ? reason.message : String(reason)))
-  }, [])
+  useEffect(() => { void store.refresh(true) }, [store])
 
   useEffect(() => {
     if (!compatible || !provider || !model) return
     let active = true
-    setEffort('')
     setReasoning(null)
     void call<Reasoning>({ action: 'reasoning', provider, model }).then(
       value => { if (active) setReasoning({ provider, model, value }) },
@@ -164,79 +249,10 @@ function ModelDetectView(): ReactNode {
   }, [compatible, provider, model])
 
   useEffect(() => {
-    if (!busy || !catalog) return
-    let active = true
-    let timer: ReturnType<typeof setTimeout>
-    const poll = async () => {
-      try {
-        const status = await call<JobStatus>({ action: 'status', token: catalog.token })
-        if (!active) return
-        setReplies(status.replies)
-        if (status.state === 'running') timer = setTimeout(() => void poll(), 1000)
-        else {
-          if (status.state === 'done' && status.result) {
-            setResult(status.result)
-            try {
-              const record = { id: catalog.token, savedAt: Date.now(), parallel, result: status.result }
-              const records = [record, ...readHistory().filter(item => item.id !== record.id)].slice(0, 100)
-              localStorage.setItem(HISTORY_KEY, JSON.stringify(records))
-              setHistory(records)
-              setStorageError('')
-            } catch {
-              setStorageError('未能保存本次检测结果，请检查浏览器的本地存储设置。')
-            }
-          }
-          else setError(status.message ?? '模型检测失败。')
-          setBusy(false)
-        }
-      } catch (reason) {
-        if (!active) return
-        setError(reason instanceof Error ? reason.message : String(reason))
-        setBusy(false)
-      }
-    }
-    if (used) void poll()
-    return () => { active = false; clearTimeout(timer) }
-  }, [busy, catalog, used, parallel])
-
-  const refresh = async (): Promise<void> => {
-    if (busy || refreshing) return
-    setRefreshing(true)
-    setError('')
-    try {
-      setCatalog(await call<Catalog>({ action: 'catalog' }))
-      setUsed(false)
-      setReplies([])
-      setResult(null)
-    } catch (reason) {
-      setError(reason instanceof Error ? reason.message : String(reason))
-    } finally {
-      setRefreshing(false)
-    }
-  }
-
-  const start = async (): Promise<void> => {
-    if (!catalog || !compatible || !provider || !model || busy || refreshing || used) return
-    setBusy(true)
-    setError('')
-    setResult(null)
-    setReplies([])
-    try {
-      await call({ action: 'start', token: catalog.token, provider, model, parallel: parallel && catalog.supportsParallel === true, reasoningEffort: options.some(option => option.id === effort) ? effort : undefined })
-      setUsed(true)
-    }
-    catch (reason) {
-      setError(reason instanceof Error ? reason.message : String(reason))
-      setBusy(false)
-      setUsed(true)
-    }
-  }
-
-  const openHistory = () => {
+    if (page !== 'history') return
     try { setHistory(readHistory()) }
-    catch { setHistory([]); setStorageError('无法读取本地检测历史。') }
-    setPage('history')
-  }
+    catch { setHistory([]); store.update({ storageError: '无法读取本地检测历史。' }) }
+  }, [page, result, store])
 
   return h('div', { className: 'md-root' },
     h('div', { className: 'md-header' },
@@ -246,7 +262,7 @@ function ModelDetectView(): ReactNode {
     ),
     h('nav', { className: 'md-pages', 'aria-label': '模型检测导航', style: { display: 'flex', gap: 8, maxWidth: 1440, margin: '0 auto 12px' } },
       h('button', { className: 'md-secondary', type: 'button', 'aria-pressed': page === 'detect', onClick: () => setPage('detect') }, '模型检测'),
-      h('button', { className: 'md-secondary', type: 'button', 'aria-pressed': page === 'history', onClick: openHistory }, '检测历史'),
+      h('button', { className: 'md-secondary', type: 'button', 'aria-pressed': page === 'history', onClick: () => setPage('history') }, '检测历史'),
     ),
     storageError && h('div', { className: 'md-error', role: 'alert' }, storageError),
     page === 'history' ? h('section', { className: 'md-body', 'aria-label': '检测历史' },
@@ -265,22 +281,21 @@ function ModelDetectView(): ReactNode {
         h('div', { className: 'md-card-title' }, '选择检测对象'),
         h('label', null, '供应商', h('select', { disabled: busy, value: provider, onChange: (event: any) => {
           const next = event.target.value
-          setProvider(next)
-          setModel(catalog.providers.find(item => item.id === next)?.models[0]?.id ?? '')
+          store.update({ provider: next, model: catalog.providers.find(item => item.id === next)?.models[0]?.id ?? '', effort: '' })
         } }, ...catalog.providers.map(item => h('option', { value: item.id, key: item.id }, item.name ?? item.id)))),
-        h('label', null, '模型', h('select', { disabled: busy, value: model, onChange: (event: any) => setModel(event.target.value) }, ...(selectedProvider?.models ?? []).map(item => h('option', { value: item.id, key: item.id }, item.name ?? item.id)))),
-        h('label', null, '思考强度', h('select', { disabled: busy || options.length === 0, value: effort, onChange: (event: any) => setEffort(event.target.value) },
+        h('label', null, '模型', h('select', { disabled: busy, value: model, onChange: (event: any) => store.update({ model: event.target.value, effort: '' }) }, ...(selectedProvider?.models ?? []).map(item => h('option', { value: item.id, key: item.id }, item.name ?? item.id)))),
+        h('label', null, '思考强度', h('select', { disabled: busy || options.length === 0, value: effort, onChange: (event: any) => store.update({ effort: event.target.value }) },
           h('option', { value: '' }, defaultLabel ? `使用模型默认 · ${defaultLabel}` : compatible && provider && model && !modelReasoning ? '正在读取模型能力…' : '使用模型默认（未指定）'),
           ...options.map(option => h('option', { value: option.id, key: option.id }, option.name)))),
         h('label', null, '请求方式',
           h('span', { style: { display: 'flex', alignItems: 'center', gap: 6, minHeight: 35 } },
-            h('input', { type: 'checkbox', role: 'switch', checked: parallel && catalog.supportsParallel === true, disabled: busy || !catalog.supportsParallel, onChange: (event: any) => setParallel(event.target.checked), 'aria-label': '并发请求' }),
+            h('input', { type: 'checkbox', role: 'switch', checked: parallel && catalog.supportsParallel === true, disabled: busy || !catalog.supportsParallel, onChange: (event: any) => store.update({ parallel: event.target.checked }), 'aria-label': '并发请求' }),
             '并发请求',
           ),
         ),
         h('div', { className: 'md-actions', style: { paddingTop: 0, gridColumn: '-2 / -1' } },
-          h('button', { className: 'md-secondary', type: 'button', disabled: busy || refreshing, onClick: () => void refresh() }, refreshing ? '正在换题…' : '换一组提示词'),
-          h('button', { className: 'md-primary', type: 'button', disabled: !compatible || busy || refreshing || used || !provider || !model || !modelReasoning, onClick: () => void start() },
+          h('button', { className: 'md-secondary', type: 'button', disabled: busy || refreshing, onClick: () => void store.refresh() }, refreshing ? '正在换题…' : '换一组提示词'),
+          h('button', { className: 'md-primary', type: 'button', disabled: !compatible || busy || refreshing || used || !provider || !model || !modelReasoning, onClick: () => void store.start(options.some(option => option.id === effort) ? effort : undefined) },
             busy ? '检测进行中…' : used ? '换一组后可再检测' : '开始检测'),
         ),
       ),
@@ -309,12 +324,14 @@ function ModelDetectIcon({ size = 18 }: { size?: number } = {}): ReactNode {
 }
 
 export function apply(ctx: any): void {
+  const store = createDetectionStore()
+  ctx.effect(() => store.dispose, 'model-detect polling')
   // The current shell exposes the left-rail panel list and the corresponding
   // keyed main-panel seat. Register through slot injection so older shells
   // without these seats simply omit the feature instead of breaking startup.
   ctx.slots.inject('main', () => ctx.slots.register(
     { name: 'main', key: 'dsh-model-detect' },
-    () => h(ModelDetectView),
+    () => h(ModelDetectView, { store }),
   ))
   ctx.slots.inject('sidebar.panellist', () => ctx.slots.register(
     {
