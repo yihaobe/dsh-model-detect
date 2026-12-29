@@ -207,7 +207,7 @@ test('Client 在原生侧栏注册可随主题变色的 SVG 图标', async () =>
   } } } })
   assert.deepEqual([...plugin.inject], ['slots'])
   const slots = new Map()
-  plugin.apply({ slots: {
+  plugin.apply({ effect: register => register(), slots: {
     inject(_name, register) { register() },
     register(options, render) { slots.set(options.name, { options, render }) },
   } })
