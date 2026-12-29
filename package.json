@@ -1,6 +1,6 @@
 {
   "name": "dsh-model-detect",
-  "version": "0.1.0",
+  "version": "1.0.0",
   "private": true,
   "type": "module",
   "description": "DeepSeek Harness 模型指纹检测插件，复用 DSH 已配置的供应商与模型。",
@@ -29,7 +29,9 @@
     "test": "npm run build && node --test test/*.test.mjs"
   },
   "dsh": {
-    "bundle": { "patch": "./cordis.patch.yml" },
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
     "client": {
       "platform": "web",
       "inject": [
